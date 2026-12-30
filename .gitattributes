@@ -1,0 +1,5 @@
+# Main application is C# (UWP / Xbox Game Bar widget); keep language stats honest.
+*.cs linguist-language=C#
+*.xaml linguist-language=XAML
+*.py linguist-vendored
+*.ipynb linguist-vendored
