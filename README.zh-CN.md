@@ -1,5 +1,11 @@
 # Fairy.StereoDirection
 
+![Illustration of a ring highlighting a source 55° right of center.](docs/direction.svg)
+
+[体验左右声像演示](https://yizhiqianxingzhe.me/?lang=zh#demo) · [查看基准测试](benchmark/README.md)
+
+网页演示由你手动指定声源位置。Windows 组件会从系统音频中估计方向。
+
 **面向无障碍与静音场景的 Windows 非侵入式只读 360° 空间声场可视化引擎。**
 
 [English](README.md) | [简体中文](README.zh-CN.md)
