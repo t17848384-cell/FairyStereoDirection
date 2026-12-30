@@ -1,0 +1,77 @@
+{
+  "version": "4.3.0",
+  "active_profile": "audio_only_generic",
+  "description": "Decoupled Fairy Stereo Accessibility Engine — STFT-DUET + Pluggable YawProvider + Circular Bayesian 360 Fusion",
+  "yaw_provider": {
+    "type": "audio_only"
+  },
+  "minimap": {
+    "auto_calibrate": true,
+    "recalibrate_after_lost_s": 1.5,
+    "scale_candidates": [0.85, 0.92, 1.0, 1.08, 1.15],
+    "ring_fraction_min": 0.50,
+    "floor_fraction_min": 0.060,
+    "smooth_floor_fraction_min": 0.002,
+    "wall_fraction_min": 0.006,
+    "white_luma_thresh": 235.0,
+    "white_fraction_max": 0.42,
+    "mean_luma_min": 12.0,
+    "ncc_min": 0.44,
+    "psr_min": 8.0,
+    "spectral_z_min": 1.75,
+    "wall_structure_min": 0.13,
+    "isolated_ncc_min": 0.56,
+    "isolated_psr_min": 18.0,
+    "reanchor_ncc_min": 0.48,
+    "reanchor_psr_min": 12.0,
+    "rotation_cut_deg": 45.0
+  },
+  "audio": {
+    "repeated_pulse": false,
+    "binaural_profile": true,
+    "binaural_profile_path": "hrtf/binaural_profile_analytical.json",
+    "channel_bias_db": 0.0,
+    "sample_rate": 48000,
+    "low_band_hz": [60, 350],
+    "hrtf_core_band_hz": [1600, 3200],
+    "high_band_hz": [3500, 8000],
+    "ild_weight": 0.88,
+    "itd_weight": 0.12,
+    "itd_conflict_ms": 0.12,
+    "self_fire_pan_max": 0.103,
+    "self_fire_rms_min": 0.18,
+    "self_fire_tail_ms": 350.0,
+    "quiet_rms_thresh": 0.0028
+  },
+  "kinematics": {
+    "mode": "aggressive",
+    "coh_min": 0.48,
+    "yaw_span_deg_conservative": 10.0,
+    "yaw_span_deg_aggressive": 8.0,
+    "u_span_min": 0.065,
+    "rmse_max": 0.105,
+    "rmse_diff_min": 0.026,
+    "score_min": 0.62,
+    "max_gap_ms": 250.0,
+    "window_ms": 1150.0,
+    "hold_ms": 1200.0,
+    "capture_delay_ms": 45.0,
+    "audio_delay_ms": 35.0
+  },
+  "bayesian": {
+    "enabled": true,
+    "hemi_posterior_min": 0.78,
+    "max_spread_deg": 33.0,
+    "footstep_ttl_ms": 1100.0,
+    "other_ttl_ms": 700.0,
+    "evidence_ttl_ms": 650.0
+  },
+  "runtime": {
+    "desktop_capture": false,
+    "active_loop_interval_s": 0.033,
+    "idle_backoff_after_s": 3.0,
+    "idle_loop_interval_s": 0.15,
+    "active_recal_interval_s": 0.35,
+    "idle_recal_interval_s": 1.2
+  }
+}

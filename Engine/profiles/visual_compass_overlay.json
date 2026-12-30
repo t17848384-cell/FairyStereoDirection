@@ -1,0 +1,46 @@
+{
+  "profile_id": "visual_compass_overlay",
+  "display_name": "Circular Rotating Visual Compass (Read-Only Visual + Binaural Fusion)",
+  "description": "Optional profile for environments with a top-left circular rotating orientation dial or compass. Combines read-only GDI rotation tracking with 28-band binaural CASA Glimpse, spherical kinematics, and periodic-pulse bearing.",
+  "yaw_provider": {
+    "type": "circular_minimap"
+  },
+  "minimap": {
+    "prior": {
+      "ref_width": 1152.0,
+      "ref_height": 648.0,
+      "cx": 136.0,
+      "cy": 148.0,
+      "r_outer": 126.0,
+      "r_inner_ratio": 0.9365079365079365
+    },
+    "search_radius_px": 24,
+    "auto_calibrate": true,
+    "recalibrate_after_lost_s": 1.5,
+    "scale_candidates": [0.85, 0.92, 1.0, 1.08, 1.15],
+    "ring_fraction_min": 0.50,
+    "floor_fraction_min": 0.060,
+    "smooth_floor_fraction_min": 0.002,
+    "wall_fraction_min": 0.006,
+    "white_luma_thresh": 235.0,
+    "white_fraction_max": 0.42,
+    "mean_luma_min": 12.0,
+    "ncc_min": 0.44,
+    "psr_min": 8.0,
+    "spectral_z_min": 1.75,
+    "wall_structure_min": 0.13,
+    "isolated_ncc_min": 0.56,
+    "isolated_psr_min": 18.0,
+    "reanchor_ncc_min": 0.48,
+    "reanchor_psr_min": 12.0,
+    "rotation_cut_deg": 45.0
+  },
+  "audio": {
+    "repeated_pulse": true,
+    "binaural_profile": true,
+    "binaural_profile_path": "hrtf/binaural_profile_analytical.json"
+  },
+  "runtime": {
+    "desktop_capture": true
+  }
+}

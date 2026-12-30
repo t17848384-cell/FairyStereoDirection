@@ -1,0 +1,17 @@
+{
+  "profile_id": "audio_only_generic",
+  "display_name": "Universal Pure-Audio 360 Accessibility Mode (Zero Screen Capture)",
+  "description": "Application-agnostic accessibility profile using the 100% MIT open analytical binaural template. Runs stationary 28-band CASA Glimpse + 72-bin Bayesian circular tracking without screen capture.",
+  "yaw_provider": {
+    "type": "audio_only"
+  },
+  "audio": {
+    "repeated_pulse": false,
+    "binaural_profile": true,
+    "binaural_profile_path": "hrtf/binaural_profile_analytical.json"
+  },
+  "runtime": {
+    "desktop_capture": false,
+    "active_loop_interval_s": 0.033
+  }
+}

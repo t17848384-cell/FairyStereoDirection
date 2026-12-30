@@ -1,0 +1,59 @@
+# Build outputs & Visual Studio artifacts
+bin/
+obj/
+AppPackages/
+BundleArtifacts/
+.vs/
+*.user
+*.suo
+*.cache
+*.pdb
+*.msix
+*.appx
+*.appxbundle
+*.cer
+*.pfx
+
+# Compiled desktop helper binary (built automatically by MSBuild)
+Desktop/StereoCapture.exe
+
+# Python bytecode & local virtual environments
+__pycache__/
+*.py[cod]
+.venv/
+venv/
+
+# Private verification artifacts, rollback candidates, recordings & local handoff notes
+verification/
+WinG-App/
+HANDOFF-*.md
+CHECKPOINT-*.md
+SPEC.md
+
+# Local benchmark & tool caches (regenerated automatically)
+benchmark/.cache/
+tools/.cache/
+
+# Local user-calibrated profiles & private acoustic captures (never push non-MIT or private recordings)
+Engine/binaural_profile.json
+Engine/profiles/local_*.json
+Engine/hrtf/local_*.json
+Engine/binaural_profile_local*.json
+*.mp4
+*.mkv
+*.avi
+*.mov
+*.wav
+*.flac
+*.mp3
+*.f32
+*.rgb
+*.raw
+*.dat
+*.pkl
+*.npy
+*.npz
+*.log
+stereo-shm.bin
+stereo-levels.txt
+stereo-diag.txt
