@@ -1,5 +1,7 @@
 # Fairy.StereoDirection
 
+[![License](https://img.shields.io/badge/license-MIT%20%2B%20MS%20Sample-blue)](LICENSE) [![Language](https://img.shields.io/badge/language-C%23-512BD4)](https://github.com/t17848384-cell/FairyStereoDirection) [![Last commit](https://img.shields.io/github/last-commit/t17848384-cell/FairyStereoDirection)](https://github.com/t17848384-cell/FairyStereoDirection/commits) [![Website](https://img.shields.io/badge/website-yizhiqianxingzhe.me-38d6f5)](https://yizhiqianxingzhe.me)
+
 **Non-invasive, read-only 360° spatial sound-field visualization engine for Windows accessibility.**
 
 [English](README.md) | [简体中文](README.zh-CN.md)
