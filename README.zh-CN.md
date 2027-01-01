@@ -66,6 +66,8 @@ powershell -ExecutionPolicy Bypass -File .\scripts\install_dev.ps1 -CheckOnly
 powershell -ExecutionPolicy Bypass -File .\scripts\install_dev.ps1 -Profile audio_only_generic
 ```
 
+**升级到 v1.4.3.1**　请先停止采集并关闭小组件，保留已注册的应用目录。安装脚本会在新目录构建，确认旧界面和采集进程均已退出后再切换。加上 `-BuildOnly` 可只构建和自检。详见[会话恢复与回归测试](ReleaseTools/README.md)。
+
 ### 2. 为你自己的耳机 / 空间音效做本地双耳校准（10–12 秒，纯本地零上传）
 个性化 28 频带校准在 6 名未见真人 CIPIC 测试中将静止态 360° 覆盖率提升 **3.4×**（`13.9% → 47.6%`，半球准确 `97.8%`，中位误差 `1.0°`）：
 ```powershell

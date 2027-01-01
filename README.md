@@ -68,6 +68,8 @@ powershell -ExecutionPolicy Bypass -File .\scripts\install_dev.ps1 -CheckOnly
 powershell -ExecutionPolicy Bypass -File .\scripts\install_dev.ps1 -Profile audio_only_generic
 ```
 
+**Upgrading to v1.4.3.1** — Stop the session and close the widget before upgrading. Keep the registered app folder in place. The installer stages each build in a new folder and checks that the old UI and worker have stopped. Use `-BuildOnly` to verify a build without registering it. See [session recovery and tests](ReleaseTools/README.md).
+
 ### 2. Calibrate for Your Own Headset / Spatial Audio (10–12 Seconds, 100% Local)
 Personalized binaural calibration increases stationary 360° coverage by **3.4×** (`13.9% → 47.6%`, `97.8%` accuracy, `1.0°` median error on unseen human CIPIC ears) without uploading any audio:
 ```powershell

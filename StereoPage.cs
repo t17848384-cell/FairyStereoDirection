@@ -28,7 +28,9 @@ namespace FairyStereoWidget {
     readonly MarkerLayout.BearingBridge bearingBridge = new MarkerLayout.BearingBridge();
 
     XboxGameBarWidget widget;
-    bool busy, loaded, starting, lastPinned;
+    bool loaded, starting, lastPinned;
+    Window ownerWindow;
+    string pollingToken;
     string token = "";
     long nextLease, lastUpdate, lastPollElapsed;
     int currentStream, lastTelemSeq, lastSingleFbSeq, lastMultiFbSeq;
@@ -75,8 +77,13 @@ namespace FairyStereoWidget {
         SaveFbSetting(view.FbEnabled);
         if (IsRunning) {
           string active = token;
-          ipc.WriteShmLease(active, true, view.FbEnabled);
-          await ipc.WriteLeaseFileAsync(active, view.FbEnabled, () => active == token);
+          if (!ipc.WriteShmLease(active, true, view.FbEnabled)) { Stop(); return; }
+          try {
+            await ipc.WriteLeaseFileAsync(active, view.FbEnabled, () => active == token);
+          } catch (Exception ex) {
+            if (loaded && active == token) ipc.RecordError("LeaseSetting", ex);
+          }
+          if (!KeepSession(active)) return;
         }
         view.RefreshLastState(IsRunning, IsPinned);
       };
@@ -96,25 +103,34 @@ namespace FairyStereoWidget {
       Loaded += (s, e) => {
         if (loaded) return;
         loaded = true;
-        Window.Current.Activated += WindowActivated;
+        ownerWindow = Window.Current;
+        ownerWindow.Activated += WindowActivated;
+        ownerWindow.Closed += WindowClosed;
         view.PreviewUntilMs = StereoIpcClient.UtcNowMs() + 2600;
         SyncPinnedMode();
         view.RenderState("立体声方向", widget == null ? "点开始测试音量 · Win+G 可固定" : "点击开始 · 可用图钉固定", 0, 0, 0, false, false, 0, 0, null, 0, null, false, IsPinned);
       };
-      Unloaded += async (s, e) => {
-        Window.Current.Activated -= WindowActivated;
-        loaded = false;
-        StopRenderLoop();
-        await StopAsync();
-        ipc.CloseShm();
-      };
+      Unloaded += (s, e) => Detach();
+    }
+
+    void WindowClosed(object sender, CoreWindowEventArgs args) { Detach(); }
+
+    void Detach() {
+      if (!loaded) return;
+      loaded = false;
+      ownerWindow.Activated -= WindowActivated;
+      ownerWindow.Closed -= WindowClosed;
+      ownerWindow = null;
+      Stop();
     }
 
     void StartRenderLoop() { renderTimer.Start(); }
     void StopRenderLoop() { renderTimer.Stop(); }
 
     void OnRenderTick(object sender, object args) {
-      if (busy || !loaded || !IsRunning) return;
+      if (!loaded || !IsRunning) return;
+      if (!KeepSession(token)) return;
+      if (pollingToken == token) return;
       long elapsed = sessionClock.ElapsedMilliseconds;
       bool pinnedChanged = IsPinned != lastPinned;
       bool dueLease = elapsed >= nextLease;
@@ -150,6 +166,7 @@ namespace FairyStereoWidget {
     }
 
     protected override void OnNavigatedFrom(NavigationEventArgs e) {
+      Detach();
       if (widget != null) widget.GameBarDisplayModeChanged -= ModeChanged;
       widget = null;
       base.OnNavigatedFrom(e);
@@ -222,7 +239,15 @@ namespace FairyStereoWidget {
       view.HideAllMarkers();
     }
 
-    async Task StopAsync() {
+    bool KeepSession(string active) {
+      if (!loaded || active != token) return false;
+      if (ipc.CurrentLease(active)) return true;
+      Stop();
+      RenderDisconnected("当前会话已结束", "");
+      return false;
+    }
+
+    void Stop() {
       string prior = token;
       token = "";
       starting = false;
@@ -233,23 +258,21 @@ namespace FairyStereoWidget {
       lastTelemSeq = lastSingleFbSeq = lastMultiFbSeq = 0;
       view.PreviewUntilMs = 0;
       ResetIndicators();
-      if (prior.Length == 0) return;
-      ipc.WriteShmLease(prior, false, false);
-      await ipc.DeleteLeaseFileIfOwnedAsync(prior);
+      if (prior.Length != 0) ipc.WriteShmLease(prior, false, false);
+      ipc.CloseShm();
+      if (prior.Length != 0) _ = ipc.DeleteLeaseFileIfOwnedAsync(prior);
     }
 
     async void Switch(object s, RoutedEventArgs e) {
-      if (busy) return;
-      busy = true;
-      view.ToggleButton.IsEnabled = false;
+      if (!loaded) return;
+      if (IsRunning) {
+        Stop();
+        view.RenderState("立体声方向", "已停止 · 点击开始", 0, 0, 0, false, false, 0, 0, null, 0, null, false, IsPinned);
+        return;
+      }
+      string active = token = Guid.NewGuid().ToString("N");
+      view.ToggleButton.Content = "停止";
       try {
-        if (IsRunning) {
-          await StopAsync();
-          view.RenderState("立体声方向", "已停止 · 点击开始", 0, 0, 0, false, false, 0, 0, null, 0, null, false, IsPinned);
-          return;
-        }
-        token = Guid.NewGuid().ToString("N");
-        string active = token;
         starting = true;
         ipc.ResetSessionStats();
         sessionClock.Restart();
@@ -261,21 +284,24 @@ namespace FairyStereoWidget {
         view.PreviewUntilMs = 0;
         ResetIndicators();
         view.RenderState("正在连接…", "多源内存通道", 0, 0, 0, false, false, 0, 0, null, 0, null, true, IsPinned);
-        ipc.WriteShmLease(active, true, view.FbEnabled);
-        await ipc.WriteLeaseFileAsync(active, view.FbEnabled, () => active == token);
-        if (!loaded || active != token) return;
-        await FullTrustProcessLauncher.LaunchFullTrustProcessForCurrentAppAsync();
-        if (loaded && active == token) {
-          view.ToggleButton.Content = "停止";
-          StartRenderLoop();
+        while (!ipc.WriteShmLease(active, true, view.FbEnabled, true)) {
+          if (!ipc.IsOwner(active) || sessionClock.ElapsedMilliseconds >= 2000) {
+            Stop();
+            RenderDisconnected("会话忙，请重试", "");
+            return;
+          }
+          await Task.Delay(15);
+          if (!loaded || active != token) return;
         }
+        await ipc.WriteLeaseFileAsync(active, view.FbEnabled, () => active == token);
+        if (!KeepSession(active)) return;
+        await FullTrustProcessLauncher.LaunchFullTrustProcessForCurrentAppAsync();
+        if (KeepSession(active)) StartRenderLoop();
       } catch (Exception ex) {
+        if (!KeepSession(active)) return;
         ipc.RecordError("Switch", ex);
-        await StopAsync();
+        Stop();
         view.RenderState("无法启动声音分析", "", 0, 0, 0, false, false, 0, 0, null, 0, null, false, IsPinned);
-      } finally {
-        busy = false;
-        view.ToggleButton.IsEnabled = true;
       }
     }
 
@@ -456,28 +482,29 @@ namespace FairyStereoWidget {
       }
     }
 
-    async Task NoUpdateAsync(string active) {
-      if (!loaded || active != token) return;
+    Task NoUpdateAsync(string active) {
+      if (!loaded || active != token) return Task.CompletedTask;
       if (sessionClock.ElapsedMilliseconds - lastUpdate > 9000) {
         string message = starting ? "未连接，请重试" : "连接中断，请重试";
-        await StopAsync();
+        Stop();
         if (loaded && !IsRunning) RenderDisconnected(message, "");
       } else if (!starting) {
         RenderDisconnected("等待声音更新", "");
       }
+      return Task.CompletedTask;
     }
 
     async void Tick() {
-      if (busy || !loaded || !IsRunning) return;
-      busy = true;
+      if (!loaded || !IsRunning || pollingToken == token) return;
       string active = token;
+      pollingToken = active;
       try {
         if (IsPinned != lastPinned) SyncPinnedMode();
         long elapsed = sessionClock.ElapsedMilliseconds;
         lastPollElapsed = elapsed;
         bool renew = elapsed >= nextLease;
         if (renew) {
-          ipc.WriteShmLease(active, true, view.FbEnabled);
+          if (!ipc.WriteShmLease(active, true, view.FbEnabled)) { Stop(); return; }
           nextLease = elapsed + 1000;
         }
         long now = StereoIpcClient.UtcNowMs();
@@ -485,34 +512,45 @@ namespace FairyStereoWidget {
 
         long at; int sc, fl; double l, r, p;
         bool mapped = ipc.TryReadShmTelemetry(active, out at, out sc, out fl, out l, out r, out p);
-        if (mapped && StereoStatus.Accept(now, at, sc, false, l, r, p)) {
+        if (mapped && ipc.TryAcceptFrame(active, now, at, sc, fl, false, l, r, p)) {
           RenderTelemetry(active, now, sc, fl, l, r, p);
           return;
         }
 
         long previous = mapped && at <= now + 100 ? at : 0;
         if (renew) await ipc.WriteLeaseFileAsync(active, view.FbEnabled, () => active == token);
-        var fallback = await ipc.TryReadTextFallbackAsync(active, previous);
-        if (!loaded || active != token) return;
+        if (!KeepSession(active)) return;
+        Tuple<bool, long, int, int, double, double, double> fallback = null;
+        try {
+          fallback = await ipc.TryReadTextFallbackAsync(active, previous);
+        } catch (Exception ex) {
+          if (!KeepSession(active)) return;
+          // A file failure does not invalidate a concurrent shared publication.
+          ipc.RecordError("ReadTextFallback", ex);
+        }
+        if (!KeepSession(active)) return;
         // A new stream or error can arrive during the awaited file read.
         // Refresh the same session before committing any fallback or disconnect.
         mapped = ipc.TryReadShmTelemetry(active, out at, out sc, out fl, out l, out r, out p);
         now = StereoIpcClient.UtcNowMs();
-        if (mapped && StereoStatus.Accept(now, at, sc, false, l, r, p)) {
+        if (mapped && ipc.TryAcceptFrame(active, now, at, sc, fl, false, l, r, p)) {
           RenderTelemetry(active, now, sc, fl, l, r, p);
           return;
         }
         if (mapped && at <= now + 100) previous = Math.Max(previous, at);
-        if (fallback.Item1 && fallback.Item2 > previous && StereoStatus.Accept(now, fallback.Item2, fallback.Item3, true, fallback.Item5, fallback.Item6, fallback.Item7)) {
+        if (fallback != null && fallback.Item1 && fallback.Item2 > previous &&
+            ipc.TryAcceptFrame(active, now, fallback.Item2, fallback.Item3, fallback.Item4,
+              true, fallback.Item5, fallback.Item6, fallback.Item7)) {
           RenderTelemetry(active, now, fallback.Item3, fallback.Item4, fallback.Item5, fallback.Item6, fallback.Item7);
           return;
         }
         await NoUpdateAsync(active);
       } catch (Exception ex) {
+        if (!KeepSession(active)) return;
         ipc.RecordError("Tick", ex);
         await NoUpdateAsync(active);
       } finally {
-        busy = false;
+        if (pollingToken == active) pollingToken = null;
       }
     }
   }

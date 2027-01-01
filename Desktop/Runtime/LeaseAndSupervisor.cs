@@ -26,11 +26,32 @@ namespace FairyStereo.Desktop.Runtime {
       return stamp > now - LifetimeMs && stamp <= now + ClockSkewMs;
     }
 
+    bool needsProof;
     public static string ReadLeaseFile(string filePath) {
+      bool tagged;
+      return ReadLeaseFile(filePath, out tagged);
+    }
+
+    static string ReadLeaseFile(string filePath, out bool tagged) {
       using (var f = new FileStream(filePath, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete))
       using (var r = new StreamReader(f)) {
-        return r.ReadToEnd().Trim();
+        string raw = r.ReadToEnd().Trim();
+        string prefix = FairyStereo.Ipc.StereoIpcProtocol.ProofPrefix;
+        tagged = raw.StartsWith(prefix, StringComparison.Ordinal);
+        return tagged ? raw.Substring(prefix.Length) : raw;
       }
+    }
+
+    bool HasProof() {
+      // Only a sharing violation on this token's exclusive, delete-on-close
+      // file is positive. An absent, accessible or denied file is not a lease.
+      try {
+        string name = FairyStereo.Ipc.StereoIpcProtocol.LeaseProof(token);
+        using (new FileStream(Path.Combine(Path.GetDirectoryName(path), name),
+          FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete)) return false;
+      } catch (IOException e) { return (e.HResult & 0xffff) == 32; }
+      catch (UnauthorizedAccessException) { return false; }
+      catch (ArgumentException) { return false; }
     }
 
     bool AcceptShared(long stamp, bool fb, long now) {
@@ -47,8 +68,9 @@ namespace FairyStereo.Desktop.Runtime {
       long stamp;
       bool active, fb;
       if (shm == null) return null;
-      if (!shm.TryReadLease(out latest, out stamp, out active, out fb))
-        return hadMapping ? (bool?)false : null;
+      bool observed;
+      if (!shm.TryReadLease(out latest, out stamp, out active, out fb, out observed))
+        return (hadMapping || observed) ? (bool?)false : null;
       if (latest != token || !active) return false;
       long now = TelemetryPublisher.UtcNowMs();
       if (stamp > now + ClockSkewMs) return false;
@@ -60,8 +82,8 @@ namespace FairyStereo.Desktop.Runtime {
       long after = 0;
       string shmTok = null;
       long shmTs;
-      bool shmAct = false, shmFb;
-      if (shm != null && shm.TryReadLease(out shmTok, out shmTs, out shmAct, out shmFb)) {
+      bool shmAct = false, shmFb, hadMapping = false;
+      if (shm != null && shm.TryReadLease(out shmTok, out shmTs, out shmAct, out shmFb, out hadMapping)) {
         if (shmTok == token) {
           if (!shmAct) { UsingShm = false; return false; }
           long now = TelemetryPublisher.UtcNowMs();
@@ -86,14 +108,15 @@ namespace FairyStereo.Desktop.Runtime {
       try {
         long beforeRead = after == 0 ? 0 :
           new DateTimeOffset(File.GetLastWriteTimeUtc(path)).ToUnixTimeMilliseconds();
-        string current = ReadLeaseFile(path);
+        bool tagged;
+        string current = ReadLeaseFile(path, out tagged);
         string[] parts = current.Split(new char[] { ' ', '\t' }, StringSplitOptions.RemoveEmptyEntries);
         string tokPart = parts.Length > 0 ? parts[0] : current;
         if (tokPart == token) {
           long stamp = new DateTimeOffset(File.GetLastWriteTimeUtc(path)).ToUnixTimeMilliseconds();
           long now = TelemetryPublisher.UtcNowMs();
           if (after == 0) {
-            bool? latestDecision = AfterFileRead(shmTok != null);
+            bool? latestDecision = AfterFileRead(hadMapping);
             if (latestDecision.HasValue) return latestDecision.Value;
           }
           if (!Fresh(stamp, now)) return false;
@@ -109,21 +132,26 @@ namespace FairyStereo.Desktop.Runtime {
             if (latest == token) return active && Fresh(ts, now) && AcceptShared(ts, fb, now);
             if (latest != shmTok || ts != after || active != shmAct) return false;
           }
+          // Bare legacy tokens can survive Stop while deletion is pending.
+          // Never grant a file-only lease without the live UI proof.
+          if (!tagged || parts.Length > 2 || (parts.Length == 2 && parts[1] != "fb8") || !HasProof()) return false;
+          needsProof = true;
           FbEnabled = parts.Length > 1 && parts[1] == "fb8";
           verifiedMs = Math.Min(stamp, now);
           return true;
         }
         Guid id;
-        if (Guid.TryParseExact(tokPart, "N", out id)) return AfterFileRead(shmTok != null) ?? false;
+        if (Guid.TryParseExact(tokPart, "N", out id)) return AfterFileRead(hadMapping) ?? false;
       } catch (FileNotFoundException) {
-        return AfterFileRead(shmTok != null) ?? false;
+        return AfterFileRead(hadMapping) ?? false;
       } catch (DirectoryNotFoundException) {
-        return AfterFileRead(shmTok != null) ?? false;
+        return AfterFileRead(hadMapping) ?? false;
       } catch (IOException e) {
         int code = e.HResult & 0xffff;
         if (code != 32 && code != 33) throw;
       }
-      return AfterFileRead(shmTok != null) ?? (after == 0 && Fresh(verifiedMs, TelemetryPublisher.UtcNowMs()));
+      return AfterFileRead(hadMapping) ?? (after == 0 && Fresh(verifiedMs, TelemetryPublisher.UtcNowMs())
+        && (!needsProof || HasProof()));
     }
   }
 

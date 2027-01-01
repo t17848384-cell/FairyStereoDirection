@@ -60,11 +60,20 @@ namespace FairyStereo.Desktop.Ipc {
     }
 
     public bool TryReadLease(out string token, out long leaseUtcMs, out bool activeFlag, out bool fbEnabled) {
+      bool observed;
+      return TryReadLease(out token, out leaseUtcMs, out activeFlag, out fbEnabled, out observed);
+    }
+
+    // A nonzero sequence is evidence of a writer, even if no attempt obtains
+    // a complete lease. An untouched mapping still supports file-only clients.
+    internal bool TryReadLease(out string token, out long leaseUtcMs, out bool activeFlag, out bool fbEnabled, out bool observed) {
+      observed = false;
       token = null; leaseUtcMs = 0; activeFlag = false; fbEnabled = false;
       if (view == null) return false;
       for (int tries = 0; tries < 4; tries++) {
         int s1 = view.ReadInt32(StereoIpcProtocol.LeaseOffset + 4);
         Thread.MemoryBarrier();
+        if (s1 != 0) observed = true;
         if (s1 <= 0) continue;
         if ((s1 & 1) != 0) {
           if (tries == 2) Thread.Sleep(1);

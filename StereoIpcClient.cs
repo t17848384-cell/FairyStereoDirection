@@ -16,7 +16,6 @@ namespace FairyStereoWidget {
     FileStream shmFs;
     MemoryMappedFile shmMmf;
     MemoryMappedViewAccessor shmView;
-    int leaseSeq;
 
     // Preallocated buffers eliminate 30 Hz byte[]/string heap churn.
     readonly byte[] leaseBuf = new byte[StereoIpcProtocol.LeaseRegionSize];
@@ -75,7 +74,8 @@ namespace FairyStereoWidget {
     }
 
     public void ResetSessionStats() {
-      startupToken = publicToken = null;
+      InvalidateSnapshots();
+      acceptedToken = startupToken = publicToken = null;
       tickGapCursor = 0;
       tickGapCount = 0;
       lastTickMs = 0;
@@ -139,15 +139,145 @@ namespace FairyStereoWidget {
     }
 
     public void CloseShm() {
+      InvalidateSnapshots();
       try { if (shmView != null) shmView.Dispose(); } catch (Exception) { }
       try { if (shmMmf != null) shmMmf.Dispose(); } catch (Exception) { }
       try { if (shmFs != null) shmFs.Dispose(); } catch (Exception) { }
       shmView = null; shmMmf = null; shmFs = null;
     }
 
-    public void WriteShmLease(string activeToken, bool isActive, bool fbEnabled) {
-      if (!EnsureShm()) return;
+    // Multiple pages can refer to the same files. Only an explicit start
+    // may acquire ownership. Never queue Stop behind a storage operation.
+    static readonly object leaseGate = new object();
+    static readonly SemaphoreSlim leaseFiles = new SemaphoreSlim(1, 1);
+    static volatile string owner;
+
+    // Only the session which reached file I/O needs cleanup. Stop cancels
+    // queued writers without waiting for a previous session's file operation.
+    sealed class FileSession {
+      readonly CancellationTokenSource waiting = new CancellationTokenSource();
+      FileStream proof;
+      public readonly string Token;
+      public bool Published;
+      public volatile bool Lost;
+      public FileSession(string token) { Token = token; }
+      public CancellationToken Cancel { get { return waiting.Token; } }
+      public bool Open() {
+        if (Cancel.IsCancellationRequested) return false;
+        if (proof != null) return true;
+        // A tagged lease is valid only while this exclusive handle exists.
+        // Never hold a monitor over the operating system open.
+        string path = Path.Combine(State.Path, StereoIpcProtocol.LeaseProof(Token));
+        var f = new FileStream(path, FileMode.CreateNew, FileAccess.ReadWrite, FileShare.None,
+          1, FileOptions.DeleteOnClose);
+        lock (this) {
+          if (!Cancel.IsCancellationRequested) { proof = f; return true; }
+        }
+        f.Dispose();
+        return false;
+      }
+      public bool End() {
+        waiting.Cancel();
+        FileStream f;
+        lock (this) { f = proof; proof = null; }
+        if (f == null) return false;
+        f.Dispose();
+        return true;
+      }
+    }
+    FileSession session;
+
+    // Cooperative writer gate across UI processes. Keep the empty gate file:
+    // deleting it during hand-off would allow two independent locks. The OS
+    // releases the exclusive handle on close or process termination.
+    static async Task<FileStream> EnterFilesAsync(CancellationToken cancel) {
+      string path = Path.Combine(State.Path, "stereo-lease-io.lock");
+      var clock = System.Diagnostics.Stopwatch.StartNew();
+      while (true) {
+        cancel.ThrowIfCancellationRequested();
+        try {
+          return new FileStream(path, FileMode.OpenOrCreate, FileAccess.ReadWrite, FileShare.None);
+        } catch (IOException ex) {
+          if ((ex.HResult & 0xffff) != 32 || clock.ElapsedMilliseconds >= 2000) throw;
+        }
+        await Task.Delay(15, cancel).ConfigureAwait(false);
+      }
+    }
+
+    static bool Matches(string raw, string token) {
+      string expected = StereoIpcProtocol.ProofPrefix + token;
+      return raw == expected || raw == expected + " fb8";
+    }
+    public bool IsOwner(string activeToken) { return owner == activeToken; }
+
+    // Only a new owner must serialize behind an outgoing writer. Stop and
+    // polling must be able to leave as soon as another page owns the lease.
+    static bool EnterLease(string activeToken, bool begin) {
+      if (begin) { Monitor.Enter(leaseGate); return true; }
+      while (owner == activeToken) {
+        if (Monitor.TryEnter(leaseGate, 1)) return true;
+      }
+      return false;
+    }
+
+    public bool CurrentLease(string activeToken) {
+      if (!EnterLease(activeToken, false)) return false;
       try {
+        if (!IsOwner(activeToken) || (session != null && session.Lost)) return false;
+        if (shmView == null) return true;
+        try { return OwnedMapping(activeToken); }
+        catch (Exception ex) { RecordError("LeaseOwner", ex); return false; }
+      } finally { Monitor.Exit(leaseGate); }
+    }
+
+    bool OwnedMapping(string activeToken) {
+      EnsureCachedToken(activeToken);
+      for (int i = 0; i < 4; i++) {
+        int seq = shmView.ReadInt32(StereoIpcProtocol.LeaseOffset + 4);
+        if (seq == 0) return true;
+        if ((seq & 1) != 0) continue;
+        Interlocked.MemoryBarrier();
+        shmView.ReadArray(StereoIpcProtocol.LeaseOffset, leaseBuf, 0, leaseBuf.Length);
+        Interlocked.MemoryBarrier();
+        if (seq != shmView.ReadInt32(StereoIpcProtocol.LeaseOffset + 4)) continue;
+        return StereoIpcProtocol.ReadInt32(leaseBuf, 0) == StereoIpcProtocol.MagicLease
+          && StereoIpcProtocol.TokenEquals(leaseBuf, 20, expectedTokBuf)
+          && StereoIpcProtocol.ReadInt32(leaseBuf, 16) == 1;
+      }
+      return false;
+    }
+
+    public bool WriteShmLease(string activeToken, bool isActive, bool fbEnabled, bool begin = false) {
+      if (!EnterLease(activeToken, begin)) return false;
+      try {
+        // Retrying a busy start must not reclaim a newer local session.
+        if (begin && (session == null || session.Token != activeToken)) {
+          owner = activeToken;
+          session = new FileSession(activeToken);
+        }
+        if (!IsOwner(activeToken)) return false;
+        if (!isActive) owner = null;
+        if (!isActive && shmView == null) return true;
+        if (!EnsureShm()) return true;
+        try {
+          // The monitor covers pages in this process only. Cooperating
+          // writers lock one byte of the backing file across check + commit.
+          // Mapped readers still use the seqlock. Never wait here on Stop.
+          try { shmFs.Lock(StereoIpcProtocol.LeaseOffset, 1); }
+          catch (IOException ex) when ((ex.HResult & 0xffff) == 33) { return false; }
+          try {
+            if (!begin && !OwnedMapping(activeToken)) return false;
+            CommitLease(activeToken, isActive, fbEnabled);
+          } finally { shmFs.Unlock(StereoIpcProtocol.LeaseOffset, 1); }
+        } catch (Exception ex) {
+          RecordError("WriteShmLease", ex);
+          CloseShm();
+        }
+        return true;
+      } finally { Monitor.Exit(leaseGate); }
+    }
+
+    void CommitLease(string activeToken, bool isActive, bool fbEnabled) {
         Array.Clear(leaseBuf, 0, leaseBuf.Length);
         StereoIpcProtocol.WriteInt64(leaseBuf, 8, UtcNowMs());
         StereoIpcProtocol.WriteInt32(leaseBuf, 16, isActive ? 1 : 0);
@@ -155,7 +285,10 @@ namespace FairyStereoWidget {
         StereoIpcProtocol.WriteInt32(leaseBuf, 52, (isActive && fbEnabled) ? 1 : 0);
         StereoIpcProtocol.WriteInt32(leaseBuf, 56, StereoIpcProtocol.ProtocolVersion);
 
-        leaseSeq += 1; if ((leaseSeq & 1) == 0) leaseSeq += 1;
+        // Continue the shared sequence across owners, including recovery
+        // from an interrupted writer. Keep committed values positive.
+        int previous = shmView.ReadInt32(StereoIpcProtocol.LeaseOffset + 4);
+        int leaseSeq = previous < 0 || previous >= int.MaxValue - 2 ? 1 : (previous + 1) | 1;
         shmView.Write(StereoIpcProtocol.LeaseOffset, StereoIpcProtocol.MagicLease);
         shmView.Write(StereoIpcProtocol.LeaseOffset + 4, leaseSeq);
         Interlocked.MemoryBarrier();
@@ -163,29 +296,61 @@ namespace FairyStereoWidget {
         Interlocked.MemoryBarrier();
         leaseSeq += 1;
         shmView.Write(StereoIpcProtocol.LeaseOffset + 4, leaseSeq);
-      } catch (Exception ex) {
-        RecordError("WriteShmLease", ex);
-        CloseShm();
-      }
     }
 
     public async Task WriteLeaseFileAsync(string activeToken, bool fbEnabled, Func<bool> stillActive) {
-      var file = await State.CreateFileAsync(StereoIpcProtocol.LeaseFileName, CreationCollisionOption.OpenIfExists);
-      if (stillActive()) {
-        await FileIO.WriteTextAsync(file, fbEnabled ? (activeToken + " fb8") : activeToken);
-      }
+      // Call the page predicate on its dispatcher. Use only the process owner
+      // after suspension so a closed dispatcher cannot strand the semaphore.
+      var current = session;
+      if (current == null || current.Token != activeToken || !stillActive()) return;
+      try { await leaseFiles.WaitAsync(current.Cancel).ConfigureAwait(false); }
+      catch (OperationCanceledException) { return; }
+      try {
+        if (!IsOwner(activeToken)) return;
+        await Task.Run(async () => {
+          using (await EnterFilesAsync(current.Cancel).ConfigureAwait(false)) {
+            if (!IsOwner(activeToken) || current.Lost || !current.Open()) return;
+            // Only the initial publication can displace another process.
+            // A renewal must never recreate or overwrite a replaced lease.
+            if (current.Published) {
+              var prior = await State.TryGetItemAsync(StereoIpcProtocol.LeaseFileName) as StorageFile;
+              if (prior == null || !Matches((await FileIO.ReadTextAsync(prior)).Trim(), activeToken)) {
+                current.Lost = true;
+                return;
+              }
+            }
+            if (!IsOwner(activeToken)) return;
+            var file = await State.CreateFileAsync(StereoIpcProtocol.LeaseFileName,
+              CreationCollisionOption.OpenIfExists);
+            if (!IsOwner(activeToken)) return;
+            await FileIO.WriteTextAsync(file, StereoIpcProtocol.ProofPrefix + activeToken + (fbEnabled ? " fb8" : ""));
+            current.Published = true;
+          }
+        }).ConfigureAwait(false);
+      } catch (OperationCanceledException) when (current.Cancel.IsCancellationRequested) {
+        // The page stopped while waiting for another process.
+      } finally { leaseFiles.Release(); }
     }
 
     public async Task DeleteLeaseFileIfOwnedAsync(string priorToken) {
+      var current = session;
+      if (current == null || current.Token != priorToken) return;
+      session = null;
+      if (!current.End()) return;
+      await leaseFiles.WaitAsync().ConfigureAwait(false);
       try {
-        var file = await State.TryGetItemAsync(StereoIpcProtocol.LeaseFileName) as StorageFile;
-        if (file != null) {
-          string cur = (await FileIO.ReadTextAsync(file)).Trim();
-          if (cur == priorToken || cur.StartsWith(priorToken + " ")) await file.DeleteAsync();
-        }
+        // The departing window may never pump another callback.
+        await Task.Run(async () => {
+          using (await EnterFilesAsync(CancellationToken.None).ConfigureAwait(false)) {
+            var file = await State.TryGetItemAsync(StereoIpcProtocol.LeaseFileName) as StorageFile;
+            if (file == null) return;
+            string cur = (await FileIO.ReadTextAsync(file)).Trim();
+            if (Matches(cur, priorToken)) await file.DeleteAsync();
+          }
+        }).ConfigureAwait(false);
       } catch (Exception ex) {
-        RecordError("DeleteLeaseFile", ex);
-      }
+        if (owner == null) RecordError("DeleteLeaseFile", ex);
+      } finally { leaseFiles.Release(); }
     }
 
     public bool TryReadShmTelemetry(string expectedToken, out long utcMs, out int stateCode, out int flags, out double l, out double r, out double pan) {
@@ -358,17 +523,95 @@ namespace FairyStereoWidget {
       return double.TryParse(s, NumberStyles.Float, Ci, out v) && !double.IsInfinity(v) && !double.IsNaN(v);
     }
 
+    string acceptedToken;
+    long acceptedAt;
+    int acceptedFlags, acceptedCode;
+    bool acceptedFile;
+    double acceptedLeft, acceptedRight, acceptedPan;
+
+    // Apply the same order across ticks and transports. Repeated samples are
+    // normal at UI refresh rates, especially with the 500 ms file heartbeat.
+    public bool TryAcceptFrame(string token, long now, long at, int code, int flags,
+      bool file, double left, double right, double pan) {
+      if (!StereoStatus.Accept(now, at, code, file, left, right, pan)) return false;
+      if (acceptedToken == token) {
+        if (at < acceptedAt) return false;
+        if (at == acceptedAt) {
+          int before = acceptedFlags >> 8, next = flags >> 8;
+          if (before != next) {
+            // SessionRunner increments 1..0x7fffff then wraps to 1.
+            // A fatal error may be published with no stream identifier.
+            if (before <= 0 || next <= 0) {
+              if (next != 0 || code != StereoIpcProtocol.StateError) return false;
+            } else {
+              int advance = next - before;
+              if (advance < 0) advance += 0x7fffff;
+              if (advance > 0x3fffff) return false;
+            }
+          } else if (acceptedCode >= StereoIpcProtocol.StateUnsupported &&
+                     (code == StereoIpcProtocol.StateLive || code == StereoIpcProtocol.StateQuiet)) {
+            // A completed Watch cannot publish another live frame on that stream.
+            return false;
+          } else if (file) {
+            // A text copy cannot supersede the same mapped publication.
+            if (!acceptedFile || code != acceptedCode || flags != acceptedFlags ||
+                left != acceptedLeft || right != acceptedRight || pan != acceptedPan) return false;
+          }
+        }
+      }
+      acceptedToken = token;
+      acceptedAt = at;
+      acceptedCode = code;
+      acceptedFlags = flags;
+      acceptedFile = file;
+      acceptedLeft = left;
+      acceptedRight = right;
+      acceptedPan = pan;
+      return true;
+    }
+
+    // Stop and restart invalidate in-flight opens, including any sharing retries.
+    volatile int snapshotEpoch;
+    // The dispatcher creates and detaches a source per epoch. Request
+    // cancellation off the dispatcher; a provider may block or ignore it.
+    // Only the actual completion of each operation returns a read slot.
+    CancellationTokenSource snapshotCancel;
+    void InvalidateSnapshots() {
+      snapshotEpoch++;
+      var old = snapshotCancel;
+      snapshotCancel = null;
+      if (old != null) _ = Task.Run(() => {
+        try { old.Cancel(); }
+        catch (AggregateException) { /* best effort, epoch already retired */ }
+      });
+    }
     string startupToken, publicToken;
-    async Task<string> ReadSnapshotAsync(string name) {
+    static readonly Tuple<bool, long, int, int, double, double, double> NoSnapshot =
+      Tuple.Create(false, 0L, 0, 0, 0.0, 0.0, 0.0);
+    // Two slots allow a restart past one orphaned read. Do not queue more
+    // work or release a slot until the underlying operation really completes.
+    static readonly SemaphoreSlim snapshotSlots = new SemaphoreSlim(2, 2);
+    async Task<string> ReadSnapshotAsync(string name, int epoch) {
+      if (!snapshotSlots.Wait(0)) return "";
+      try {
+        if (epoch != snapshotEpoch) return "";
+        if (snapshotCancel == null) snapshotCancel = new CancellationTokenSource();
+        return await ReadSnapshotCoreAsync(name, epoch, snapshotCancel.Token).ConfigureAwait(false);
+      }
+      finally { snapshotSlots.Release(); }
+    }
+
+    async Task<string> ReadSnapshotCoreAsync(string name, int epoch, CancellationToken cancel) {
       string raw = "";
       // A rename can invalidate the StorageFile obtained just before it.
       // Reopen by name on a transient sharing conflict without blocking XAML.
-      for (int attempt = 0; attempt < 3; ++attempt) {
+      for (int attempt = 0; attempt < 3 && epoch == snapshotEpoch; ++attempt) {
         try {
-          var file = await State.TryGetItemAsync(name) as StorageFile;
-          if (file != null) raw = await FileIO.ReadTextAsync(file);
+          var file = await State.TryGetItemAsync(name).AsTask(cancel).ConfigureAwait(false) as StorageFile;
+          if (file != null && epoch == snapshotEpoch) raw = await FileIO.ReadTextAsync(file).AsTask(cancel).ConfigureAwait(false);
           break;
         } catch (Exception ex) {
+          if (epoch != snapshotEpoch) return "";
           int code = ex.HResult & 0xffff;
           if (code != 2 && code != 32 && code != 33) throw;
           if (attempt == 2) {
@@ -376,25 +619,29 @@ namespace FairyStereoWidget {
             return "";
           }
         }
-        await Task.Delay(6);
+        await Task.Delay(6, cancel).ConfigureAwait(false);
       }
       return raw;
     }
 
     public async Task<Tuple<bool, long, int, int, double, double, double>> TryReadTextFallbackAsync(string expectedToken, long minTimestampExclusive) {
       FileFallbacks++;
-      string raw = await ReadSnapshotAsync(StereoIpcProtocol.LevelsFileName);
+      int epoch = snapshotEpoch;
+      string raw = await ReadSnapshotAsync(StereoIpcProtocol.LevelsFileName, epoch);
+      if (epoch != snapshotEpoch) return NoSnapshot;
       // Once the public file belongs to this session, never fall back to an older startup copy.
       if (publicToken != expectedToken) {
         string prefix = expectedToken + " ";
         if (!raw.StartsWith(prefix, StringComparison.Ordinal)) {
           string name = StereoIpcProtocol.StartupFile(expectedToken);
           if (name != null) {
-            raw = await ReadSnapshotAsync(name);
+            raw = await ReadSnapshotAsync(name, epoch);
+            if (epoch != snapshotEpoch) return NoSnapshot;
             if (raw.StartsWith(prefix, StringComparison.Ordinal)) startupToken = expectedToken;
             else if (startupToken == expectedToken) {
               // The writer may have promoted the staged file between the two opens.
-              raw = await ReadSnapshotAsync(StereoIpcProtocol.LevelsFileName);
+              raw = await ReadSnapshotAsync(StereoIpcProtocol.LevelsFileName, epoch);
+              if (epoch != snapshotEpoch) return NoSnapshot;
               if (raw.StartsWith(prefix, StringComparison.Ordinal)) publicToken = expectedToken;
             }
           }
@@ -409,15 +656,18 @@ namespace FairyStereoWidget {
         int fFlags = 0;
         if ((code == StereoIpcProtocol.StateQuiet && f[2] != "quiet")
             || (f.Length >= 7 && !int.TryParse(f[6], out fFlags))) {
-          return Tuple.Create(false, 0L, 0, 0, 0.0, 0.0, 0.0);
+          return NoSnapshot;
         }
         // Nine-field legacy text has no version or native bearing.
         fFlags &= ~StereoIpcProtocol.FlagDiscreteSurround;
         return Tuple.Create(true, at, code, fFlags, l, r, p);
       }
-      return Tuple.Create(false, 0L, 0, 0, 0.0, 0.0, 0.0);
+      return NoSnapshot;
     }
 
-    public void Dispose() { CloseShm(); }
+    public void Dispose() {
+      if (session != null) { session.End(); session = null; }
+      CloseShm();
+    }
   }
 }

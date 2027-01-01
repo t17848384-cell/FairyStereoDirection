@@ -13,6 +13,7 @@
   powershell -ExecutionPolicy Bypass -File .\scripts\install_dev.ps1 -Uninstall
 #>
 param(
+    [switch]$BuildOnly,
     [switch]$CheckOnly,
     [switch]$Uninstall,
     [ValidateSet('Debug', 'Release')]
@@ -102,30 +103,23 @@ if (-not $makeappx) { throw "makeappx.exe not found. Install Windows 10/11 SDK."
 if (-not $python) { throw "Python 3.10+ with numpy and pillow not found. Run: pip install numpy pillow" }
 
 if ([string]::IsNullOrWhiteSpace($OutDir)) {
-    $OutDir = Join-Path $repoRoot 'bin\sideload_app'
+    $OutDir = Join-Path $repoRoot ("bin\sideload_" + [Guid]::NewGuid().ToString('N').Substring(0,8))
 }
 $pkgDir = Join-Path $OutDir 'AppPackages'
 $appDir = Join-Path $OutDir 'App'
 
-if (Test-Path $OutDir) { Remove-Item -Recurse -Force $OutDir }
+if (Test-Path -LiteralPath $OutDir) { throw "Use a new output directory. An existing folder may still contain a registered package." }
 New-Item -ItemType Directory -Path $pkgDir -Force | Out-Null
-
-$activeProcs = Get-Process -Name 'StereoCapture','FairyStereoWidget' -ErrorAction SilentlyContinue
-if ($activeProcs) {
-    Write-Host "Stopping idle FairyStereo processes: $($activeProcs.ProcessName -join ', ')"
-    $activeProcs | Stop-Process -Force -ErrorAction SilentlyContinue
-    Start-Sleep -Milliseconds 400
-}
 
 Write-Host "`nBuilding FairyStereoWidget ($Configuration | x64)..."
 & $msbuild (Join-Path $repoRoot 'FairyStereoWidget.csproj') `
-    /t:Build `
+    /restore /t:Build /p:GenerateAppxPackageOnBuild=true `
     /p:Configuration=$Configuration `
     /p:Platform=x64 `
     /p:AppxBundle=Never `
     /p:UapAppxPackageBuildMode=SideloadOnly `
     /p:AppxPackageSigningEnabled=false `
-    /p:AppxPackageDir="$pkgDir\" `
+    "/p:AppxPackageDir=$pkgDir/" `
     /v:minimal
 if ($LASTEXITCODE -ne 0) { throw "MSBuild failed with exit code $LASTEXITCODE" }
 
@@ -158,9 +152,14 @@ if ($mismatches -ne 0) { throw "MSIX SHA-256 integrity check failed!" }
 
 if (-not [string]::IsNullOrWhiteSpace($Profile)) {
     $cfgFile = Join-Path $appDir 'Engine\config.json'
-    $cfgObj = Get-Content $cfgFile -Raw | ConvertFrom-Json
-    $cfgObj.active_profile = $Profile
-    $cfgObj | ConvertTo-Json -Depth 10 | Set-Content $cfgFile -Encoding UTF8
+    $cfgObj = Get-Content $cfgFile -Raw -Encoding UTF8 | ConvertFrom-Json
+    if ($Profile -notmatch '^[a-zA-Z0-9_-]+$' -or !(Test-Path -LiteralPath "$appDir\Engine\profiles\$Profile.json")) {
+        throw "Profile not found in the staged package."
+    }
+    if ($cfgObj.active_profile -cne $Profile) {
+        $cfgObj.active_profile = $Profile
+        [IO.File]::WriteAllText($cfgFile, ($cfgObj | ConvertTo-Json -Depth 10), [Text.UTF8Encoding]::new($false))
+    }
     Write-Host "Configured packaged active_profile = $Profile"
 }
 
@@ -170,7 +169,6 @@ if ($sc.ExitCode -ne 0) { throw "StereoCapture.exe --selftest failed ($($sc.Exit
 & $python -B (Join-Path $appDir 'Engine\fairy_core_engine.py') --mode selftest
 if ($LASTEXITCODE -ne 0) { throw "Engine selftest failed ($LASTEXITCODE)" }
 
-Write-Host "`nRegistering Xbox Game Bar widget (requires Windows Developer Mode)..."
-Add-AppxPackage -Register (Join-Path $appDir 'AppxManifest.xml') -ForceApplicationShutdown -ForceUpdateFromAnyVersion
-Get-AppxPackage -Name 'Fairy.StereoDirection' | Select-Object Name, Version, Status | Format-Table -AutoSize
+if ($BuildOnly) { Write-Host "Verified package staged at $appDir"; return }
+& "$PSScriptRoot\register_dev.ps1" -AppDir $appDir
 Write-Host "Done! Press Win+G -> Widget Menu -> '立体声方向' -> Start -> Pin." -ForegroundColor Green

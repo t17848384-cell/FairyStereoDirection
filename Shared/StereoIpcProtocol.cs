@@ -40,6 +40,12 @@ namespace FairyStereo.Ipc {
     public const int CueGunshot = 2;
 
     public const string LeaseFileName = "stereo-lease.txt";
+    public const string ProofPrefix = "v2:";
+    public static string LeaseProof(string token) {
+      Guid id;
+      if (!Guid.TryParseExact(token, "N", out id)) throw new ArgumentException("token");
+      return "stereo-live-" + id.ToString("N") + ".lock";
+    }
     public const string LevelsFileName = "stereo-levels.txt";
     // Only a validated lease GUID may form a per-session path.
     public static string StartupFile(string token) {

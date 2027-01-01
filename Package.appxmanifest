@@ -9,7 +9,7 @@
   <Identity
     Name="Fairy.StereoDirection"
     Publisher="CN=Fairy Audio Tools"
-    Version="1.4.3.0" />
+    Version="1.4.3.1" />
 
 
   <mp:PhoneIdentity PhoneProductId="0c3b1a33-3da2-4af6-a8cd-0c46102f3731" PhonePublisherId="00000000-0000-0000-0000-000000000000" />
